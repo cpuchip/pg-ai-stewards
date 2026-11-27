@@ -13,7 +13,8 @@
 -- result {"probe_skipped": "<why>"} and sends nothing to the model. A probe still ends as done or error, so the
 -- in-flight dedup in enqueue_due_model_probes and every status check stay as they are.
 --
--- trigger_resolve_model_probe (re-authored from v32, verbatim but for the skip block) records a skipped probe as
+-- trigger_resolve_model_probe (re-authored from v32, verbatim but for the skip block and four dashes in v32's text,
+-- three in comments and one in the ok detail string, written as other punctuation) records a skipped probe as
 -- last_probed_at = now(), probe_detail 'auto-probe skipped: <why>', probed_via 'auto-probe-skip', and leaves usable
 -- and supports_streaming untouched, so the model goes to the back of the due queue without being marked unusable.
 -- A model with no row yet gets one with usable's default, the same assumption as having no row. Oracle:
@@ -68,7 +69,7 @@ BEGIN
     IF NEW.status = 'error' THEN
         -- #item2 + v32: a tool-bearing STREAMING request that 400s/5xxs, or whose
         -- SSE stream carries an error event (the "may not exist / no access"
-        -- rejection), lands here — the probe's whole point is to make the
+        -- rejection), lands here; the probe's whole point is to make the
         -- streaming-path failure visible. Streaming did NOT work.
         v_usable    := false;
         v_stream_ok := false;
@@ -94,7 +95,7 @@ BEGIN
         v_stream_ok := length(trim(COALESCE(v_content, ''))) >= 16 OR v_has_tools;
         v_usable    := v_stream_ok;
         IF v_usable THEN
-            v_detail := format('auto-probe (streaming): ok — %s content chars%s, finish=%s',
+            v_detail := format('auto-probe (streaming): ok: %s content chars%s, finish=%s',
                                length(COALESCE(v_content, '')),
                                CASE WHEN v_has_tools
                                     THEN format(' + %s tool_call(s)', jsonb_array_length(v_tool_calls))
@@ -106,8 +107,8 @@ BEGIN
         END IF;
     END IF;
 
-    -- v32: supports_streaming is now a first-class, honestly-measured signal —
-    -- the outcome of a stream:true probe — recorded alongside usable. For
+    -- v32: supports_streaming is now a first-class, honestly-measured signal,
+    -- the outcome of a stream:true probe, recorded alongside usable. For
     -- openai-format models usable IS the streaming verdict (a model that only
     -- works non-streaming is not dispatchable, because dispatch always streams).
     INSERT INTO stewards.model_capability
