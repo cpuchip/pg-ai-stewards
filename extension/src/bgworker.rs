@@ -2929,10 +2929,123 @@ fn send_with_retry(
     }
 }
 
+/// v79: whether a provider's probes may only run on a model the server already
+/// has loaded. STEWARDS_PROVIDER_<NAME>_PROBE_LOADED_ONLY set to 1/true/yes or
+/// 0/false/no decides; unset, it is on for the provider named lm_studio, the
+/// server that loads a model on demand to answer a request for it.
+fn probe_needs_loaded(provider_name: &str) -> bool {
+    let key = format!("STEWARDS_PROVIDER_{}_PROBE_LOADED_ONLY", provider_name.to_ascii_uppercase());
+    parse_loaded_only(std::env::var(&key).ok().as_deref(), provider_name)
+}
+
+fn parse_loaded_only(setting: Option<&str>, provider_name: &str) -> bool {
+    match setting.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("1") | Some("true") | Some("yes") => true,
+        Some("0") | Some("false") | Some("no") => false,
+        _ => provider_name == "lm_studio",
+    }
+}
+
+/// LM Studio keeps its own model states beside the OpenAI-compatible base:
+/// http://host:1234/v1 has them at http://host:1234/api/v0/models.
+fn lm_studio_state_url(base_url: &str) -> String {
+    let b = base_url.trim_end_matches('/');
+    let root = b.strip_suffix("/v1").unwrap_or(b);
+    format!("{}/api/v0/models", root)
+}
+
+/// From LM Studio's /api/v0/models answer: None when `model` is listed as
+/// loaded, else why a probe of it is skipped.
+fn loaded_state(body: &serde_json::Value, model: &str) -> Option<String> {
+    let Some(list) = body.get("data").and_then(|d| d.as_array()) else {
+        return Some("the server's model list had no data".to_string());
+    };
+    match list.iter().find(|m| m.get("id").and_then(|v| v.as_str()) == Some(model)) {
+        None => Some(format!("{} is not in the server's model list", model)),
+        Some(m) => match m.get("state").and_then(|v| v.as_str()) {
+            Some("loaded") => None,
+            Some(s) => Some(format!("{} is {} on the server", model, s)),
+            None => Some(format!("{} has no state in the server's model list", model)),
+        },
+    }
+}
+
+/// v79: ask the server whether `model` is loaded before a probe is sent. A
+/// server that cannot be read counts as not loaded: a probe sent then could
+/// load the model, which is the thing this check exists to stop.
+fn probe_skip_reason(provider: &crate::providers::Provider, model: &str) -> Option<String> {
+    let url = lm_studio_state_url(&provider.base_url);
+    let resp = match http_client().get(&url).timeout(Duration::from_secs(5)).send() {
+        Ok(r) => r,
+        Err(e) => return Some(format!("the server's model states could not be read ({})", e.to_string().chars().take(120).collect::<String>())),
+    };
+    if !resp.status().is_success() {
+        return Some(format!("the server's model states answered HTTP {}", resp.status().as_u16()));
+    }
+    match resp.text().ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) {
+        Some(body) => loaded_state(&body, model),
+        None => Some("the server's model states were not JSON".to_string()),
+    }
+}
+
+#[cfg(test)]
+mod probe_loaded_tests {
+    use super::{lm_studio_state_url, loaded_state, parse_loaded_only};
+    use serde_json::json;
+
+    #[test]
+    fn state_url_sits_beside_the_v1_base() {
+        assert_eq!(lm_studio_state_url("http://host.docker.internal:1234/v1"), "http://host.docker.internal:1234/api/v0/models");
+        assert_eq!(lm_studio_state_url("http://host.docker.internal:1234/v1/"), "http://host.docker.internal:1234/api/v0/models");
+        assert_eq!(lm_studio_state_url("http://127.0.0.1:1234"), "http://127.0.0.1:1234/api/v0/models");
+    }
+
+    #[test]
+    fn only_a_loaded_model_is_probed() {
+        let body = json!({"data": [
+            {"id": "qwen/qwen3.6-27b", "state": "not-loaded"},
+            {"id": "lfm3-1.7b@q8_0", "state": "loaded"},
+            {"id": "no-state-model"}
+        ]});
+        assert_eq!(loaded_state(&body, "lfm3-1.7b@q8_0"), None);
+        assert_eq!(loaded_state(&body, "qwen/qwen3.6-27b").as_deref(), Some("qwen/qwen3.6-27b is not-loaded on the server"));
+        assert_eq!(loaded_state(&body, "gone/model").as_deref(), Some("gone/model is not in the server's model list"));
+        assert_eq!(loaded_state(&body, "no-state-model").as_deref(), Some("no-state-model has no state in the server's model list"));
+        assert_eq!(loaded_state(&json!({"error": "x"}), "lfm3-1.7b@q8_0").as_deref(), Some("the server's model list had no data"));
+    }
+
+    #[test]
+    fn the_setting_decides_and_lm_studio_is_on_by_default() {
+        assert!(parse_loaded_only(None, "lm_studio"));
+        assert!(!parse_loaded_only(None, "opencode_go"));
+        assert!(parse_loaded_only(Some(" TRUE "), "ollama"));
+        assert!(parse_loaded_only(Some("1"), "ollama"));
+        assert!(!parse_loaded_only(Some("0"), "lm_studio"));
+        assert!(!parse_loaded_only(Some("no"), "lm_studio"));
+        assert!(parse_loaded_only(Some("maybe"), "lm_studio"), "an unreadable setting keeps the default");
+    }
+}
+
 fn chat(provider_name: &str, payload: &serde_json::Value) -> Result<WorkOutcome, String> {
     // 88: overlay-aware resolution — a wizard-added provider (or a rotated
     // key) dispatches without a restart. Env registry is the fallback.
     let provider = resolve_dispatch_provider(provider_name)?;
+
+    // v79: a probe to a server that loads models on demand runs only on a model
+    // it already has loaded; otherwise it is finished as skipped and nothing is
+    // sent, so a nightly test never puts a model onto the card.
+    if payload.get("_probe").is_some() && probe_needs_loaded(provider_name) {
+        let model = payload
+            .get("body")
+            .and_then(|b| b.get("model"))
+            .and_then(|v| v.as_str())
+            .or_else(|| payload.get("requested_model").and_then(|v| v.as_str()))
+            .unwrap_or("");
+        if let Some(reason) = probe_skip_reason(&provider, model) {
+            pgrx::log!("pg_ai_stewards: probe of {}/{} skipped: {}", provider_name, model, reason);
+            return Ok(WorkOutcome::Echo(serde_json::json!({ "probe_skipped": reason })));
+        }
+    }
 
     let session_id = payload
         .get("session_id")

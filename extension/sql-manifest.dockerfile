@@ -83,3 +83,4 @@ COPY v75-lore-merge.sql ./
 COPY v76-permission-default.sql ./
 COPY v77-tokens-prompt.sql ./
 COPY v78-long-context-card.sql ./
+COPY v79-probe-loaded-only.sql ./
