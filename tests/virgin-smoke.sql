@@ -8889,4 +8889,65 @@ BEGIN
     RAISE NOTICE 'OK 145: over the line every share is priced at the long card, output included; at the line the base card; cache shares carry a request over; NULL long cache rates fall back; no line prices as before; the cost row says long_context=1 (v78)';
 END $vs145$;
 
-\echo '== ALL VIRGIN-SMOKE ASSERTIONS PASSED — the authored chain (v00→v78 volumes; v00→v27 was 00→107, v28 = files-interface, v29 = normalize, v30 = workspaces, v31 = steward park, v32 = dispatch honesty, v33 = wargame w2, v34 = park honesty, v35 = graph-health lint, v36 = keeper constitution, v37/v38 = verdict/crawl regex markdown, v39 = pr-url gate, v40 = probe budget, v41/v42 = graph-lint exemptions + unmined, v43/v44/v45 = fact edges + dedup + recall, v46 = cache discipline, v47 = judge resume, v48 = window clamp, v49 = memory lanes, v50 = lane write path, v51 = write-path hardening, v52 = lane identity mode, v53 = posture guard hardening, v54 = posture chooses source, v55 = roster authority, v56 = project metrics, v57 = doc-split preamble fix, v58 = lane_check fleet-runnable, v59 = intent on first call, v60 = rendered input keeps its backslashes, v61 = probe omits temperature for Anthropic, v62 = round-one budget and tools-off compose, v63 = spend cap time zone, v64 = stage images, v65 = agent anthropic options, v66 = batch dispatch, v67 = max_tokens on every round, v69 = every fetch-md tool is a web tool, v70 = the [ctx:handle] label off the message, v71 = tool rounds count per turn, v72 = prompt-cache lifetimes, v73 = instance defaults, v74 = soft-cap notice wording, v75 = entity merge, v76 = permission default, v77 = the whole prompt, v78 = long-context card) is sound =='
+-- =====================================================================
+-- OK 146 (v79): a probe the background worker skipped (the model was not loaded on a server that loads models on
+-- demand) sent nothing, so it moves the model to the back of the due queue and leaves its verdict alone; a probe that
+-- finished without the marker is read as before.
+-- =====================================================================
+DO $vs146$
+DECLARE
+    v_bad   bigint;
+    v_good  bigint;
+    v_new   bigint;
+    v_plain bigint;
+    v_row   record;
+BEGIN
+    -- (A) an earlier failed probe left usable=false; a skip keeps it, moves last_probed_at, and says why
+    INSERT INTO stewards.model_capability (provider, model, usable, supports_streaming, last_probed_at, probe_detail, probed_via)
+    VALUES ('vs146_prov', 'vs146-was-bad', false, false, now() - interval '30 days', 'auto-probe (streaming): dispatch error: x', 'auto-probe');
+    v_bad := stewards.enqueue_model_probe('vs146_prov', 'vs146-was-bad');
+    UPDATE stewards.work_queue SET status = 'done', done_at = now(),
+           result = '{"probe_skipped": "vs146-was-bad is not-loaded on the server"}'::jsonb
+     WHERE id = v_bad;
+    SELECT * INTO v_row FROM stewards.model_capability WHERE provider = 'vs146_prov' AND model = 'vs146-was-bad';
+    ASSERT v_row.usable IS FALSE AND v_row.supports_streaming IS FALSE, '146A: a skip leaves an earlier verdict as it was';
+    ASSERT v_row.last_probed_at > now() - interval '1 minute', '146A: a skip moves the model to the back of the due queue';
+    ASSERT v_row.probe_detail = 'auto-probe skipped: vs146-was-bad is not-loaded on the server', format('146A: the detail says why, got %s', v_row.probe_detail);
+    ASSERT v_row.probed_via = 'auto-probe-skip', format('146A: probed_via says skip, got %s', v_row.probed_via);
+    ASSERT NOT EXISTS (SELECT 1 FROM stewards.work_queue WHERE id = v_bad AND status NOT IN ('done', 'error')),
+        '146A: a skipped probe is finished, so the due queue''s in-flight dedup does not hold the model';
+
+    -- (B) a usable model stays usable through a skip
+    INSERT INTO stewards.model_capability (provider, model, usable, supports_streaming, last_probed_at, probe_detail, probed_via)
+    VALUES ('vs146_prov', 'vs146-was-good', true, true, now() - interval '30 days', 'auto-probe (streaming): ok', 'auto-probe');
+    v_good := stewards.enqueue_model_probe('vs146_prov', 'vs146-was-good');
+    UPDATE stewards.work_queue SET status = 'done', done_at = now(),
+           result = '{"probe_skipped": "the server''s model states could not be read (timed out)"}'::jsonb
+     WHERE id = v_good;
+    SELECT * INTO v_row FROM stewards.model_capability WHERE provider = 'vs146_prov' AND model = 'vs146-was-good';
+    ASSERT v_row.usable IS TRUE AND v_row.supports_streaming IS TRUE, '146B: a skip leaves a usable model usable';
+    ASSERT v_row.probe_detail LIKE 'auto-probe skipped: the server''s model states could not be read%', '146B: and says why';
+
+    -- (C) a model with no row gets one at usable's default, the same assumption as having none
+    v_new := stewards.enqueue_model_probe('vs146_prov', 'vs146-never');
+    UPDATE stewards.work_queue SET status = 'done', done_at = now(), result = '{"probe_skipped": "vs146-never is not in the server''s model list"}'::jsonb
+     WHERE id = v_new;
+    SELECT * INTO v_row FROM stewards.model_capability WHERE provider = 'vs146_prov' AND model = 'vs146-never';
+    ASSERT FOUND AND v_row.probed_via = 'auto-probe-skip' AND v_row.last_probed_at IS NOT NULL AND v_row.supports_streaming IS NULL,
+        '146C: a first skip writes a row that moves the model back and claims no streaming verdict';
+
+    -- (D) a probe that finished without the marker and with no reply is still unusable, as v32 reads it
+    v_plain := stewards.enqueue_model_probe('vs146_prov2', 'vs146-plain');
+    UPDATE stewards.work_queue SET status = 'done', done_at = now() WHERE id = v_plain;
+    SELECT * INTO v_row FROM stewards.model_capability WHERE provider = 'vs146_prov2' AND model = 'vs146-plain';
+    ASSERT v_row.usable IS FALSE AND v_row.probed_via = 'auto-probe', '146D: without the marker a done probe is read as before';
+
+    -- teardown
+    DELETE FROM stewards.messages WHERE session_id LIKE 'probe--vs146%';
+    DELETE FROM stewards.work_queue WHERE id IN (v_bad, v_good, v_new, v_plain);
+    DELETE FROM stewards.sessions WHERE id LIKE 'probe--vs146%';
+    DELETE FROM stewards.model_capability WHERE provider IN ('vs146_prov', 'vs146_prov2');
+    RAISE NOTICE 'OK 146: a probe the worker skipped (model not loaded, or states unreadable) moves the model to the back of the due queue and leaves usable and supports_streaming as they were; a first skip claims no verdict; a done probe without the marker is read as before (v79)';
+END $vs146$;
+
+\echo '== ALL VIRGIN-SMOKE ASSERTIONS PASSED: the authored chain (v00→v79 volumes; v00→v27 was 00→107, v28 = files-interface, v29 = normalize, v30 = workspaces, v31 = steward park, v32 = dispatch honesty, v33 = wargame w2, v34 = park honesty, v35 = graph-health lint, v36 = keeper constitution, v37/v38 = verdict/crawl regex markdown, v39 = pr-url gate, v40 = probe budget, v41/v42 = graph-lint exemptions + unmined, v43/v44/v45 = fact edges + dedup + recall, v46 = cache discipline, v47 = judge resume, v48 = window clamp, v49 = memory lanes, v50 = lane write path, v51 = write-path hardening, v52 = lane identity mode, v53 = posture guard hardening, v54 = posture chooses source, v55 = roster authority, v56 = project metrics, v57 = doc-split preamble fix, v58 = lane_check fleet-runnable, v59 = intent on first call, v60 = rendered input keeps its backslashes, v61 = probe omits temperature for Anthropic, v62 = round-one budget and tools-off compose, v63 = spend cap time zone, v64 = stage images, v65 = agent anthropic options, v66 = batch dispatch, v67 = max_tokens on every round, v69 = every fetch-md tool is a web tool, v70 = the [ctx:handle] label off the message, v71 = tool rounds count per turn, v72 = prompt-cache lifetimes, v73 = instance defaults, v74 = soft-cap notice wording, v75 = entity merge, v76 = permission default, v77 = the whole prompt, v78 = long-context card, v79 = a probe never loads a model) is sound =='

@@ -986,6 +986,16 @@ extension_sql_file!(
     requires = ["create_v77_tokens_prompt"],
 );
 
+// v79-probe-loaded-only.sql: a probe the background worker skipped (the model
+// was not loaded on a server that loads models on demand) moves the model to
+// the back of the due queue without marking it unusable; the worker side is
+// chat()'s probe pre-check in bgworker.rs. Oracle: virgin-smoke OK 146.
+extension_sql_file!(
+    "../v79-probe-loaded-only.sql",
+    name = "create_v79_probe_loaded_only",
+    requires = ["create_v78_long_context_card"],
+);
+
 // ---------------------------------------------------------------------------
 // Diagnostic SQL functions
 // ---------------------------------------------------------------------------

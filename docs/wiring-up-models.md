@@ -125,6 +125,19 @@ Local models price at $0/Mtok. Note: some local reasoning models always emit
 thinking — give them a generous per-call `max_tokens` or the answer can get
 truncated.
 
+LM Studio loads a model on demand to answer a request for it, so the nightly
+auto-probe tests an LM Studio model only when LM Studio already has it loaded
+(v79): the worker reads `GET /api/v0/models` beside the `/v1` base first, and
+when the model is not listed as loaded, or the list cannot be read, it finishes
+the probe as skipped, sends nothing, and moves the model to the back of the due
+queue without changing its verdict. This is on by default for the provider
+named `lm_studio`, and `STEWARDS_PROVIDER_<NAME>_PROBE_LOADED_ONLY=0` turns it off.
+`=1` turns it on for another provider, but the state read is LM Studio's own
+`GET /api/v0/models`: on a server that does not answer it the same way, the read
+fails and every probe of that provider is skipped, so there `=1` means "never
+probe". The read sends no API key, so with LM Studio's require-API-key setting on,
+every probe is skipped as `answered HTTP 401`, which shows in `probe_detail`.
+
 ## Model aliases & free-first fallback
 
 A pipeline stage normally names a concrete `provider` + `model`. But the same
